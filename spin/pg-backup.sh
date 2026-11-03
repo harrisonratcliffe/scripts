@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# pg-backup — dump Postgres databases running in Docker (Swarm or plain containers) to S3/R2.
+#
+# Usage:
+#   pg-backup <app>             back up one app (reads $CONFIG_DIR/<app>.env)
+#   pg-backup /path/to/app.env  back up using a specific env file
+#   pg-backup --all             back up every app in $CONFIG_DIR/*.env
+#
+# Config dir defaults to /etc/pg-backup (override with PG_BACKUP_CONFIG_DIR).
+#
+# Env file keys:
+#   PG_SERVICE     (required) Swarm service name (e.g. pulfra_postgres) or exact container name
+#   S3_URI         (required) destination prefix, e.g. s3://app-backups/pulfra/postgres
+#   DB_NAME        (optional) defaults to the container's POSTGRES_DB
+#   DB_USER        (optional) defaults to the container's POSTGRES_USER
+#   AWS_PROFILE    (optional) AWS CLI profile to use for this app
+#   HEARTBEAT_URL  (optional) pinged on success; "<url>/fail" pinged on failure (healthchecks.io style)
+#   PG_DUMP_ARGS   (optional) extra pg_dump arguments, e.g. "--exclude-table-data=telescope_*"
+#
+# The R2/S3 endpoint and credentials come from the AWS CLI config (/root/.aws/config, /root/.aws/credentials).
+
+set -uo pipefail
+
+CONFIG_DIR="${PG_BACKUP_CONFIG_DIR:-/etc/pg-backup}"
+LOCK_FILE="${PG_BACKUP_LOCK:-/var/lock/pg-backup.lock}"
+
+log() { printf '%s [%s] %s\n' "$(date -u +%FT%TZ)" "${APP:-pg-backup}" "$*"; }
+
+backup_one() (
+  # Runs in a subshell so one app's settings never leak into the next.
+  set -uo pipefail
+  env_file="$1"
+  APP="$(basename "$env_file" .env)"
+
+  PG_SERVICE="" S3_URI="" DB_NAME="" DB_USER="" HEARTBEAT_URL="" PG_DUMP_ARGS=""
+  set -a
+  # shellcheck disable=SC1090
+  source "$env_file"
+  set +a
+
+  ping() { [[ -n "$HEARTBEAT_URL" ]] && curl -fsS -m 10 --retry 3 "$1" >/dev/null 2>&1 || true; }
+  fail() { log "FAILED: $*"; ping "${HEARTBEAT_URL%/}/fail"; exit 1; }
+
+  [[ -n "$PG_SERVICE" ]] || fail "PG_SERVICE not set in $env_file"
+  [[ -n "$S3_URI" ]]     || fail "S3_URI not set in $env_file"
+
+  # Find the running Postgres container: Swarm service label first, then exact container name.
+  cid="$(docker ps -q -f "label=com.docker.swarm.service.name=${PG_SERVICE}" -f status=running | head -n1)"
+  [[ -n "$cid" ]] || cid="$(docker ps -q -f "name=^${PG_SERVICE}$" -f status=running | head -n1)"
+  [[ -n "$cid" ]] || fail "no running container for '${PG_SERVICE}' on this node"
+
+  ts="$(date -u +%Y-%m-%dT%H%M%SZ)"
+  dest="${S3_URI%/}/${APP}-${ts}.dump"
+  log "dumping ${PG_SERVICE} -> ${dest}"
+  start=$SECONDS
+
+  # pg_dump runs inside the container over the local socket, defaulting to the
+  # container's own POSTGRES_USER / POSTGRES_DB, so no password is needed here.
+  # (For dumps over ~50 GB, add --expected-size to the aws s3 cp call.)
+  if ! docker exec \
+        -e "BK_DB_NAME=${DB_NAME}" -e "BK_DB_USER=${DB_USER}" -e "BK_ARGS=${PG_DUMP_ARGS}" \
+        "$cid" sh -c '
+          u="${BK_DB_USER:-${POSTGRES_USER:-postgres}}"
+          d="${BK_DB_NAME:-${POSTGRES_DB:-$u}}"
+          exec pg_dump -U "$u" -Fc $BK_ARGS "$d"
+        ' \
+     | aws s3 cp - "$dest" --only-show-errors; then
+    fail "pg_dump or upload failed"
+  fi
+
+  log "ok in $((SECONDS - start))s"
+  ping "$HEARTBEAT_URL"
+)
+
+main() {
+  [[ $# -eq 1 ]] || { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+  command -v docker >/dev/null || { log "docker not found"; exit 1; }
+  command -v aws    >/dev/null || { log "aws cli not found (is /snap/bin on PATH?)"; exit 1; }
+
+  # Prevent overlapping runs (e.g. a slow backup still going when cron fires again).
+  exec 9>"$LOCK_FILE"
+  flock -n 9 || { log "another pg-backup is already running"; exit 1; }
+
+  local files=()
+  case "$1" in
+    --all)     shopt -s nullglob; files=("$CONFIG_DIR"/*.env) ;;
+    */*|*.env) files=("$1") ;;
+    *)         files=("$CONFIG_DIR/$1.env") ;;
+  esac
+  [[ ${#files[@]} -gt 0 ]] || { log "no env files found in $CONFIG_DIR"; exit 1; }
+
+  local failed=0
+  for f in "${files[@]}"; do
+    [[ -r "$f" ]] || { log "cannot read $f"; failed=$((failed + 1)); continue; }
+    backup_one "$f" || failed=$((failed + 1))
+  done
+
+  if [[ $failed -gt 0 ]]; then log "$failed backup(s) failed"; exit 1; fi
+}
+
+main "$@"
