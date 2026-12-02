@@ -2,9 +2,10 @@
 # pg-backup — dump Postgres databases running in Docker Swarm or plain Docker/Compose to S3/R2.
 #
 # Usage:
+#   pg-backup                   back up using $CONFIG_DIR/.env
 #   pg-backup <app>             back up one app (reads $CONFIG_DIR/<app>.env)
 #   pg-backup /path/to/app.env  back up using a specific env file
-#   pg-backup --all             back up every app in $CONFIG_DIR/*.env
+#   pg-backup --all             back up every env file in $CONFIG_DIR (.env and *.env)
 #
 # Config dir defaults to /etc/pg-backup (override with PG_BACKUP_CONFIG_DIR).
 #
@@ -15,6 +16,9 @@
 #                    auto   - try swarm, then docker (default)
 #   PG_SERVICE     (required) Swarm service name or container name, depending on PG_MODE
 #   S3_URI         (required) destination prefix, e.g. s3://app-backups/pulfra/postgres
+#   APP_NAME       (optional) name used in logs and backup filenames. Defaults to the env
+#                  file's name (pulfra.env -> pulfra); for a plain .env file it defaults to
+#                  the last part of S3_URI (s3://bucket/pulfra -> pulfra)
 #   DB_NAME        (optional) defaults to the container's POSTGRES_DB
 #   DB_USER        (optional) defaults to the container's POSTGRES_USER
 #   AWS_PROFILE    (optional) AWS CLI profile to use for this app
@@ -34,13 +38,22 @@ backup_one() (
   # Runs in a subshell so one app's settings never leak into the next.
   set -uo pipefail
   env_file="$1"
-  APP="$(basename "$env_file" .env)"
 
-  PG_MODE="" PG_SERVICE="" S3_URI="" DB_NAME="" DB_USER="" HEARTBEAT_URL="" PG_DUMP_ARGS=""
+  APP_NAME="" PG_MODE="" PG_SERVICE="" S3_URI="" DB_NAME="" DB_USER="" HEARTBEAT_URL="" PG_DUMP_ARGS=""
   set -a
   # shellcheck disable=SC1090
   source "$env_file"
   set +a
+
+  # Name for logs and backup files: APP_NAME, else the file name, else the end of S3_URI.
+  APP="$APP_NAME"
+  if [[ -z "$APP" ]]; then
+    APP="$(basename "$env_file")"; APP="${APP%.env}"
+  fi
+  if [[ -z "$APP" ]]; then
+    APP="${S3_URI%/}"; APP="${APP##*/}"
+  fi
+  APP="${APP:-backup}"
 
   ping() { [[ -n "$HEARTBEAT_URL" ]] && curl -fsS -m 10 --retry 3 "$1" >/dev/null 2>&1 || true; }
   fail() { log "FAILED: $*"; ping "${HEARTBEAT_URL%/}/fail"; exit 1; }
@@ -94,7 +107,7 @@ backup_one() (
 )
 
 main() {
-  [[ $# -eq 1 ]] || { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+  [[ $# -le 1 ]] || { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
   command -v docker >/dev/null || { log "docker not found"; exit 1; }
   command -v aws    >/dev/null || { log "aws cli not found (is /snap/bin on PATH?)"; exit 1; }
@@ -104,8 +117,10 @@ main() {
   flock -n 9 || { log "another pg-backup is already running"; exit 1; }
 
   local files=()
-  case "$1" in
-    --all)     shopt -s nullglob; files=("$CONFIG_DIR"/*.env) ;;
+  case "${1:-}" in
+    "")        files=("$CONFIG_DIR/.env") ;;
+    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --all)     shopt -s nullglob dotglob; files=("$CONFIG_DIR"/*.env); shopt -u dotglob ;;
     */*|*.env) files=("$1") ;;
     *)         files=("$CONFIG_DIR/$1.env") ;;
   esac
