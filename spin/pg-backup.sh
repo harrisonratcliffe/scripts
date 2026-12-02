@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pg-backup — dump Postgres databases running in Docker (Swarm or plain containers) to S3/R2.
+# pg-backup — dump Postgres databases running in Docker Swarm or plain Docker/Compose to S3/R2.
 #
 # Usage:
 #   pg-backup <app>             back up one app (reads $CONFIG_DIR/<app>.env)
@@ -9,7 +9,11 @@
 # Config dir defaults to /etc/pg-backup (override with PG_BACKUP_CONFIG_DIR).
 #
 # Env file keys:
-#   PG_SERVICE     (required) Swarm service name (e.g. pulfra_postgres) or exact container name
+#   PG_MODE        (optional) how to find the Postgres container:
+#                    swarm  - PG_SERVICE is a Swarm service name (e.g. pulfra_postgres)
+#                    docker - PG_SERVICE is a container name or Compose service name (e.g. postgres)
+#                    auto   - try swarm, then docker (default)
+#   PG_SERVICE     (required) Swarm service name or container name, depending on PG_MODE
 #   S3_URI         (required) destination prefix, e.g. s3://app-backups/pulfra/postgres
 #   DB_NAME        (optional) defaults to the container's POSTGRES_DB
 #   DB_USER        (optional) defaults to the container's POSTGRES_USER
@@ -32,7 +36,7 @@ backup_one() (
   env_file="$1"
   APP="$(basename "$env_file" .env)"
 
-  PG_SERVICE="" S3_URI="" DB_NAME="" DB_USER="" HEARTBEAT_URL="" PG_DUMP_ARGS=""
+  PG_MODE="" PG_SERVICE="" S3_URI="" DB_NAME="" DB_USER="" HEARTBEAT_URL="" PG_DUMP_ARGS=""
   set -a
   # shellcheck disable=SC1090
   source "$env_file"
@@ -44,14 +48,31 @@ backup_one() (
   [[ -n "$PG_SERVICE" ]] || fail "PG_SERVICE not set in $env_file"
   [[ -n "$S3_URI" ]]     || fail "S3_URI not set in $env_file"
 
-  # Find the running Postgres container: Swarm service label first, then exact container name.
-  cid="$(docker ps -q -f "label=com.docker.swarm.service.name=${PG_SERVICE}" -f status=running | head -n1)"
-  [[ -n "$cid" ]] || cid="$(docker ps -q -f "name=^${PG_SERVICE}$" -f status=running | head -n1)"
-  [[ -n "$cid" ]] || fail "no running container for '${PG_SERVICE}' on this node"
+  PG_MODE="${PG_MODE:-auto}"
+  PG_MODE="${PG_MODE,,}"
+
+  find_swarm() {
+    docker ps -q -f "label=com.docker.swarm.service.name=${PG_SERVICE}" -f status=running | head -n1
+  }
+  find_docker() {
+    # Exact container name first, then a Docker Compose service name.
+    local id
+    id="$(docker ps -q -f "name=^/?${PG_SERVICE}$" -f status=running | head -n1)"
+    [[ -n "$id" ]] || id="$(docker ps -q -f "label=com.docker.compose.service=${PG_SERVICE}" -f status=running | head -n1)"
+    printf '%s' "$id"
+  }
+
+  case "$PG_MODE" in
+    swarm)  cid="$(find_swarm)" ;;
+    docker) cid="$(find_docker)" ;;
+    auto)   cid="$(find_swarm)"; [[ -n "$cid" ]] || cid="$(find_docker)" ;;
+    *)      fail "PG_MODE must be 'swarm', 'docker' or 'auto' (got '${PG_MODE}')" ;;
+  esac
+  [[ -n "$cid" ]] || fail "no running container for '${PG_SERVICE}' (mode: ${PG_MODE}) on this node"
 
   ts="$(date -u +%Y-%m-%dT%H%M%SZ)"
   dest="${S3_URI%/}/${APP}-${ts}.dump"
-  log "dumping ${PG_SERVICE} -> ${dest}"
+  log "dumping ${PG_SERVICE} (${PG_MODE}) -> ${dest}"
   start=$SECONDS
 
   # pg_dump runs inside the container over the local socket, defaulting to the
