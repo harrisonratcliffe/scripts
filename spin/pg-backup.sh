@@ -21,6 +21,8 @@
 #                  the last part of S3_URI (s3://bucket/pulfra -> pulfra)
 #   DB_NAME        (optional) defaults to the container's POSTGRES_DB
 #   DB_USER        (optional) defaults to the container's POSTGRES_USER
+#   DB_PASSWORD    (optional) only needed if the container requires a password and doesn't
+#                  have POSTGRES_PASSWORD / POSTGRES_PASSWORD_FILE set in its environment
 #   AWS_PROFILE    (optional) AWS CLI profile to use for this app
 #   HEARTBEAT_URL  (optional) pinged on success; "<url>/fail" pinged on failure (healthchecks.io style)
 #   PG_DUMP_ARGS   (optional) extra pg_dump arguments, e.g. "--exclude-table-data=telescope_*"
@@ -39,7 +41,7 @@ backup_one() (
   set -uo pipefail
   env_file="$1"
 
-  APP_NAME="" PG_MODE="" PG_SERVICE="" S3_URI="" DB_NAME="" DB_USER="" HEARTBEAT_URL="" PG_DUMP_ARGS=""
+  APP_NAME="" PG_MODE="" PG_SERVICE="" S3_URI="" DB_NAME="" DB_USER="" DB_PASSWORD="" HEARTBEAT_URL="" PG_DUMP_ARGS=""
   set -a
   # shellcheck disable=SC1090
   source "$env_file"
@@ -89,14 +91,24 @@ backup_one() (
   start=$SECONDS
 
   # pg_dump runs inside the container over the local socket, defaulting to the
-  # container's own POSTGRES_USER / POSTGRES_DB, so no password is needed here.
+  # container's own user / database / password (official and Bitnami image variables).
+  # DB_PASSWORD is passed by name only (-e BK_DB_PASSWORD), so it never shows up in `ps`.
   # (For dumps over ~50 GB, add --expected-size to the aws s3 cp call.)
+  export BK_DB_PASSWORD="$DB_PASSWORD"
   if ! docker exec \
         -e "BK_DB_NAME=${DB_NAME}" -e "BK_DB_USER=${DB_USER}" -e "BK_ARGS=${PG_DUMP_ARGS}" \
+        -e BK_DB_PASSWORD \
         "$cid" sh -c '
-          u="${BK_DB_USER:-${POSTGRES_USER:-postgres}}"
-          d="${BK_DB_NAME:-${POSTGRES_DB:-$u}}"
-          exec pg_dump -U "$u" -Fc $BK_ARGS "$d"
+          u="${BK_DB_USER:-${POSTGRES_USER:-${POSTGRESQL_USERNAME:-postgres}}}"
+          d="${BK_DB_NAME:-${POSTGRES_DB:-${POSTGRESQL_DATABASE:-$u}}}"
+          pw="${BK_DB_PASSWORD:-}"
+          if [ -z "$pw" ] && [ -n "${POSTGRES_PASSWORD_FILE:-}" ] && [ -r "$POSTGRES_PASSWORD_FILE" ]; then
+            pw="$(cat "$POSTGRES_PASSWORD_FILE")"
+          fi
+          pw="${pw:-${POSTGRES_PASSWORD:-${POSTGRESQL_PASSWORD:-}}}"
+          [ -n "$pw" ] && export PGPASSWORD="$pw"
+          # -w: never prompt for a password (fail instead), so cron runs cannot hang.
+          exec pg_dump -w -U "$u" -Fc $BK_ARGS "$d"
         ' \
      | aws s3 cp - "$dest" --only-show-errors; then
     fail "pg_dump or upload failed"
